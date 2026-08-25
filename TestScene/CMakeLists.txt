@@ -1,4 +1,5 @@
-find_package(DeepSea COMPONENTS ApplicationSDL RenderBootstrap Scene REQUIRED)
+find_package(DeepSea COMPONENTS ApplicationSDLMain RenderBootstrap Scene REQUIRED)
+find_package(DeepSea COMPONENTS EasyProfiler QUIET)
 
 set(shaderConfigs)
 set(source TestScene.c LightData.cpp LightData.h TestSceneUpdate.c TestSceneUpdate.h LightData.fbs
@@ -47,8 +48,7 @@ ds_compile_shaders(shaders FILE ${CMAKE_CURRENT_SOURCE_DIR}/TestSceneCube.msl
 	${CMAKE_CURRENT_SOURCE_DIR}/TestSceneGround.msl
 	OUTPUT TestScene.mslb CONFIG ${shaderConfigs} OUTPUT_DIR ${shaderDir}
 	INCLUDE ${DEEPSEA_INCLUDE_DIR})
-ds_compile_shaders_target(TestSceneApp_shaders shaders
-	DEPENDS TestSceneApp_prepare)
+ds_compile_shaders_target(TestSceneApp_shaders shaders DEPENDS TestSceneApp_prepare)
 
 # Convert scene.
 set(sharedDir ${ROOT_DIR}/Shared)

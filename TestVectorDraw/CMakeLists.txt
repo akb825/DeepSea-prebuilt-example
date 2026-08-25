@@ -1,4 +1,5 @@
-find_package(DeepSea COMPONENTS ApplicationSDL RenderBootstrap VectorDraw REQUIRED)
+find_package(DeepSea COMPONENTS ApplicationSDLMain RenderBootstrap VectorDraw REQUIRED)
+find_package(DeepSea COMPONENTS EasyProfiler QUIET)
 
 set(shaderConfigs)
 set(srgbShaderConfigs)

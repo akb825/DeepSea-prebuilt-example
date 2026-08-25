@@ -27,6 +27,8 @@
 #include <DeepSea/Core/Profile.h>
 #include <DeepSea/Core/Timer.h>
 
+#include <DeepSea/Geometry/AlignedBox2.h>
+
 #include <DeepSea/Math/Core.h>
 #include <DeepSea/Math/Matrix44.h>
 #include <DeepSea/Math/Vector2.h>
@@ -93,7 +95,11 @@ typedef struct TestVectorDraw
 static const char* assetsDir = "TestVectorDraw-assets";
 static char shaderDir[100];
 
-const char* vectorImageFiles[] =
+static dsSystemAllocator renderAllocator;
+static dsSystemAllocator applicationAllocator;
+static dsSystemAllocator testVectorDrawAllocator;
+
+static const char* vectorImageFiles[] =
 {
 	"polygon.dsvi",
 	"line.dsvi",
@@ -160,6 +166,14 @@ static bool validateAllocator(dsAllocator* allocator, const char* name)
 	return false;
 }
 
+static void validateAllocators(void* userData)
+{
+	DS_UNUSED(userData);
+	validateAllocator((dsAllocator*)&renderAllocator, "render");
+	validateAllocator((dsAllocator*)&applicationAllocator, "application");
+	validateAllocator((dsAllocator*)&testVectorDrawAllocator, "TestVectorDraw");
+}
+
 static bool createFramebuffer(TestVectorDraw* testVectorDraw)
 {
 	uint32_t width = testVectorDraw->window->surface->preRotateWidth;
@@ -201,25 +215,40 @@ static void prevImage(TestVectorDraw* testVectorDraw)
 	testVectorDraw->updateImage = true;
 }
 
-static bool processEvent(
-	dsApplication* application, dsWindow* window, const dsEvent* event, void* userData)
+static bool processEvent(dsApplication* application, const dsEvent* event, void* userData)
 {
 	DS_UNUSED(application);
 
 	TestVectorDraw* testVectorDraw = (TestVectorDraw*)userData;
-	DS_ASSERT(!window || window == testVectorDraw->window);
 	switch (event->type)
 	{
 		case dsAppEventType_WindowClosed:
-			DS_VERIFY(dsWindow_destroy(window));
+		case dsAppEventType_WindowDestroyed:
+			DS_ASSERT(event->window == testVectorDraw->window);
+			DS_VERIFY(dsWindow_destroy(testVectorDraw->window));
 			testVectorDraw->window = NULL;
 			return false;
-		case dsAppEventType_WindowResized:
+		case dsAppEventType_WindowChanged:
+			DS_ASSERT(event->windowChange.window == testVectorDraw->window);
+			if (event->windowChange.flags & dsWindowChangeFlags_SurfaceSize)
+			{
+				if (!createFramebuffer(testVectorDraw))
+					abort();
+
+				// Touch events might be lost, so clear out state to avoid never reaching 0 again.
+				testVectorDraw->fingerCount = 0;
+				testVectorDraw->maxFingers = 0;
+			}
+			return true;
 		case dsAppEventType_SurfaceInvalidated:
+			DS_ASSERT(event->window == testVectorDraw->window);
 			if (!createFramebuffer(testVectorDraw))
 				abort();
 			return true;
 		case dsAppEventType_KeyDown:
+			if (event->key.window != testVectorDraw->window)
+				return true;
+
 			switch (event->key.key)
 			{
 				case dsKeyCode_Right:
@@ -238,18 +267,22 @@ static bool processEvent(
 						dsRenderer_setVSync(testVectorDraw->renderer, dsVSync_Disabled);
 					return false;
 				case dsKeyCode_ACBack:
+				case dsKeyCode_ACExit:
 					dsApplication_quit(application, 0);
 					return false;
 				default:
 					return true;
 			}
 		case dsAppEventType_TouchFingerDown:
+			if (event->touch.window != testVectorDraw->window)
+				return true;
+
 			++testVectorDraw->fingerCount;
-			testVectorDraw->maxFingers = dsMax(testVectorDraw->fingerCount,
-				testVectorDraw->maxFingers);
-			return true;
+			testVectorDraw->maxFingers = dsMax(
+				testVectorDraw->fingerCount, testVectorDraw->maxFingers);
+			return false;
 		case dsAppEventType_TouchFingerUp:
-			if (testVectorDraw->fingerCount == 0)
+			if (event->touch.window != testVectorDraw->window || testVectorDraw->fingerCount == 0)
 				return true;
 
 			--testVectorDraw->fingerCount;
@@ -271,7 +304,7 @@ static bool processEvent(
 				}
 				testVectorDraw->maxFingers = 0;
 			}
-			return true;
+			return false;
 		default:
 			return true;
 	}
@@ -285,6 +318,7 @@ static void draw(dsApplication* application, dsWindow* window, void* userData)
 	DS_ASSERT(testVectorDraw->window == window);
 	dsRenderer* renderer = testVectorDraw->renderer;
 	dsCommandBuffer* commandBuffer = renderer->mainCommandBuffer;
+	const dsRenderSurface* surface = window->surface;
 
 	if (testVectorDraw->updateImage)
 	{
@@ -303,9 +337,23 @@ static void draw(dsApplication* application, dsWindow* window, void* userData)
 
 	dsVectorImage* image = testVectorDraw->vectorImages[testVectorDraw->curVectorImage];
 
+	float windowWidth = (float)window->width;
+	float windowHeight = (float)window->height;
+	float surfaceWidth = (float)surface->width;
+	float surfaceHeight = (float)surface->height;
+	float pixelScale = surfaceWidth/windowWidth;
+	dsAlignedBox2f safeBounds;
+	safeBounds.min.x = (float)window->safeArea.min.x*pixelScale;
+	safeBounds.min.y = (float)window->safeArea.min.y*pixelScale;
+	safeBounds.max.x = (float)window->safeArea.max.x*pixelScale;
+	safeBounds.max.y = (float)window->safeArea.max.y*pixelScale;
+	dsVector2f safeSize;
+	dsAlignedBox2_extents(safeSize, safeBounds);
+
+	// Logical size within the safe area.
 	dsVector2f size;
 	DS_VERIFY(dsVectorImage_getSize(&size, image));
-	float windowAspect = (float)window->surface->width/(float)window->surface->height;
+	float windowAspect = safeSize.x/safeSize.y;
 	float imageAspect = size.x/size.y;
 	float imageToWindowAspect = windowAspect/imageAspect;
 	if (imageToWindowAspect < 1.0f)
@@ -313,11 +361,21 @@ static void draw(dsApplication* application, dsWindow* window, void* userData)
 	else
 		size.x = size.y*windowAspect;
 
-	dsMatrix44f projection, surfaceRotation, modelViewProjection;
-	DS_VERIFY(dsRenderer_makeOrtho(&projection, renderer, 0.0f, size.x, 0.0f, size.y, 0.0f, 1.0f));
+	// Add padding as necessary to encompass the full window outside of the safe area.
+	dsVector2f fullSize;
+	fullSize.x = size.x*surfaceWidth/safeSize.x;
+	fullSize.y = size.y*surfaceHeight/safeSize.y;
+
+	dsMatrix44f temp, projection, surfaceRotation, safeAreaTransform, modelViewProjection;
+	DS_VERIFY(dsRenderer_makeOrtho(
+		&projection, renderer, 0.0f, fullSize.x, 0.0f, fullSize.y, 0.0f, 1.0f));
 	DS_VERIFY(dsRenderSurface_makeRotationMatrix44(
 		&surfaceRotation, testVectorDraw->window->surface->rotation));
-	dsMatrix44f_mul(&modelViewProjection, &surfaceRotation, &projection);
+	// Shift the lower-left to the safe area.
+	dsMatrix44f_makeTranslate(&safeAreaTransform, safeBounds.min.x*fullSize.x/windowWidth,
+		(surfaceHeight - safeBounds.max.y)*fullSize.y/windowHeight, 0.0f);
+	dsMatrix44f_mul(&temp, &projection, &safeAreaTransform);
+	dsMatrix44f_mul(&modelViewProjection, &surfaceRotation, &temp);
 
 	dsVectorShaders* shaders;
 	if (testVectorDraw->wireframe)
@@ -330,39 +388,57 @@ static void draw(dsApplication* application, dsWindow* window, void* userData)
 	DS_VERIFY(dsRenderPass_end(testVectorDraw->renderPass, commandBuffer));
 }
 
-static bool setup(TestVectorDraw* testVectorDraw, dsApplication* application,
-	dsAllocator* allocator, bool srgb)
+static void shutdown(void* userData)
+{
+	TestVectorDraw* testVectorDraw = (TestVectorDraw*)userData;
+	if (testVectorDraw->vectorImages)
+	{
+		for (uint32_t i = 0; i < testVectorDraw->vectorImageCount; ++i)
+			DS_VERIFY(dsVectorImage_destroy(testVectorDraw->vectorImages[i]));
+		DS_VERIFY(dsAllocator_free(testVectorDraw->allocator, testVectorDraw->vectorImages));
+	}
+	DS_VERIFY(dsVectorResources_destroy(testVectorDraw->vectorResources));
+	dsMaterial_destroy(testVectorDraw->material);
+	DS_VERIFY(dsShader_destroy(testVectorDraw->textureIconShader));
+	DS_VERIFY(dsMaterialDesc_destroy(testVectorDraw->textureIconMaterialDesc));
+	DS_VERIFY(dsShaderVariableGroupDesc_destroy(testVectorDraw->textureIconDataDesc));
+	DS_VERIFY(dsVectorShaders_destroy(testVectorDraw->wireframeShaders));
+	DS_VERIFY(dsVectorShaders_destroy(testVectorDraw->shaders));
+	DS_VERIFY(dsVectorShaderModule_destroy(testVectorDraw->shaderModule));
+	DS_VERIFY(dsRenderPass_destroy(testVectorDraw->renderPass));
+	DS_VERIFY(dsFramebuffer_destroy(testVectorDraw->framebuffer));
+	DS_VERIFY(dsWindow_destroy(testVectorDraw->window));
+	DS_VERIFY(dsAllocator_free(testVectorDraw->allocator, testVectorDraw));
+}
+
+static bool setup(dsApplication* application, dsAllocator* allocator, bool srgb)
 {
 	DS_PROFILE_FUNC_START();
 
 	dsRenderer* renderer = application->renderer;
 	dsResourceManager* resourceManager = renderer->resourceManager;
+	DS_VERIFY(dsApplication_setFinalizer(application, &validateAllocators, NULL));
+
+	TestVectorDraw* testVectorDraw = DS_ALLOCATE_OBJECT(allocator, TestVectorDraw);
+	if (!testVectorDraw)
+		DS_PROFILE_FUNC_RETURN(false);
+
+	memset(testVectorDraw, 0, sizeof(TestVectorDraw));
 	testVectorDraw->allocator = allocator;
 	testVectorDraw->renderer = renderer;
+	DS_VERIFY(dsApplication_setUserData(application, testVectorDraw, &shutdown));
 
 	dsEventResponder responder = {&processEvent, testVectorDraw, 0, 0};
 	DS_VERIFY(dsApplication_addEventResponder(application, &responder));
 
-	uint32_t targetWindowSize = dsApplication_adjustWindowSize(application, 0, TARGET_SIZE);
-	float targetImageSize = dsApplication_adjustSize(application, 0, (float)TARGET_SIZE);
+	uint32_t targetWindowSize = dsApplication_adjustWindowSize(application, NULL, TARGET_SIZE);
 	testVectorDraw->window = dsWindow_create(application, allocator, "Test Vector Draw", NULL,
-		NULL, targetWindowSize, targetWindowSize,
-		dsWindowFlags_Resizeable | dsWindowFlags_DelaySurfaceCreate,
+		NULL, targetWindowSize, targetWindowSize, dsWindowFlags_Resizable,
 		dsRenderSurfaceUsage_ClientRotations);
 	if (!testVectorDraw->window)
 	{
 		DS_LOG_ERROR_F("TestVectorDraw", "Couldn't create window: %s", dsErrorString(errno));
 		DS_PROFILE_FUNC_RETURN(false);
-	}
-
-	if (DS_ANDROID || DS_IOS)
-		dsWindow_setStyle(testVectorDraw->window, dsWindowStyle_FullScreen);
-
-	if (!dsWindow_createSurface(testVectorDraw->window))
-	{
-		DS_LOG_ERROR_F("TestVectorDraw", "Couldn't create window surface: %s",
-			dsErrorString(errno));
-		return false;
 	}
 
 	DS_VERIFY(dsWindow_setDrawFunction(testVectorDraw->window, &draw, testVectorDraw, NULL));
@@ -519,7 +595,7 @@ static bool setup(TestVectorDraw* testVectorDraw, dsApplication* application,
 	initResources.resources = &testVectorDraw->vectorResources;
 	initResources.resourceCount = 1;
 
-	dsTimer timer = dsTimer_create();
+	float targetImageSize = testVectorDraw->window->contentScale*(float)TARGET_SIZE;
 	dsVector2f targetImageSize2f = {{targetImageSize, targetImageSize}};
 	for (uint32_t i = 0; i < testVectorDraw->vectorImageCount; ++i)
 	{
@@ -544,41 +620,25 @@ static bool setup(TestVectorDraw* testVectorDraw, dsApplication* application,
 			DS_PROFILE_FUNC_RETURN(false);
 		}
 		DS_LOG_INFO_F("TestVectorDraw", "Loaded %s in %g s", vectorImageFiles[i],
-			dsTimer_ticksToSeconds(timer, dsTimer_currentTicks() - start));
+			dsTimer_ticksToSeconds(application->timer, dsTimer_currentTicks() - start));
 	}
 
 	dsVectorScratchData_destroy(scratchData);
 	DS_PROFILE_FUNC_RETURN(true);
 }
 
-static void shutdown(TestVectorDraw* testVectorDraw)
+#if DS_ANDROID && DS_HAS_EASY_PROFILER
+static void startEasyProfilerOnPermission(void* userData, const char* permission, bool granted)
 {
-	if (testVectorDraw->vectorImages)
-	{
-		for (uint32_t i = 0; i < testVectorDraw->vectorImageCount; ++i)
-			DS_VERIFY(dsVectorImage_destroy(testVectorDraw->vectorImages[i]));
-		DS_VERIFY(dsAllocator_free(testVectorDraw->allocator, testVectorDraw->vectorImages));
-	}
-	DS_VERIFY(dsVectorResources_destroy(testVectorDraw->vectorResources));
-	dsMaterial_destroy(testVectorDraw->material);
-	DS_VERIFY(dsShader_destroy(testVectorDraw->textureIconShader));
-	DS_VERIFY(dsMaterialDesc_destroy(testVectorDraw->textureIconMaterialDesc));
-	DS_VERIFY(dsShaderVariableGroupDesc_destroy(testVectorDraw->textureIconDataDesc));
-	DS_VERIFY(dsVectorShaders_destroy(testVectorDraw->wireframeShaders));
-	DS_VERIFY(dsVectorShaders_destroy(testVectorDraw->shaders));
-	DS_VERIFY(dsVectorShaderModule_destroy(testVectorDraw->shaderModule));
-	DS_VERIFY(dsRenderPass_destroy(testVectorDraw->renderPass));
-	DS_VERIFY(dsFramebuffer_destroy(testVectorDraw->framebuffer));
-	DS_VERIFY(dsWindow_destroy(testVectorDraw->window));
+	DS_UNUSED(userData);
+	DS_UNUSED(permission);
+	if (granted)
+		dsEasyProfiler_startListening(DS_DEFAULT_EASY_PROFILER_PORT);
 }
-
-int dsMain(int argc, const char** argv)
-{
-#if DS_HAS_EASY_PROFILER
-	dsEasyProfiler_start(false);
-	dsEasyProfiler_startListening(DS_DEFAULT_EASY_PROFILER_PORT);
 #endif
 
+dsApplication* dsMain(int argc, const char* const* argv)
+{
 	dsRendererType rendererType = dsRendererType_Default;
 	const char* deviceName = NULL;
 	bool srgb = false;
@@ -587,7 +647,7 @@ int dsMain(int argc, const char** argv)
 		if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0)
 		{
 			printHelp(argv[0]);
-			return 0;
+			return NULL;
 		}
 		else if (strcmp(argv[i], "--srgb") == 0)
 			srgb = true;
@@ -597,14 +657,14 @@ int dsMain(int argc, const char** argv)
 			{
 				printf("--renderer option requires an argument\n");
 				printHelp(argv[0]);
-				return 1;
+				return NULL;
 			}
 			rendererType = dsRenderBootstrap_rendererTypeFromName(argv[++i]);
 			if (rendererType == dsRendererType_Default)
 			{
 				printf("Unknown renderer type: %s\n", argv[i]);
 				printHelp(argv[0]);
-				return 1;
+				return NULL;
 			}
 		}
 		else if (strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--device") == 0)
@@ -613,7 +673,7 @@ int dsMain(int argc, const char** argv)
 			{
 				printf("--device option requires an argument\n");
 				printHelp(argv[0]);
-				return 1;
+				return NULL;
 			}
 			deviceName = argv[++i];
 		}
@@ -621,7 +681,7 @@ int dsMain(int argc, const char** argv)
 		{
 			printf("Unknown option: %s\n", argv[i]);
 			printHelp(argv[0]);
-			return 1;
+			return NULL;
 		}
 	}
 
@@ -631,11 +691,8 @@ int dsMain(int argc, const char** argv)
 	DS_LOG_INFO("TestVectorDraw", "Press 'W' to toggle wireframe.");
 	DS_LOG_INFO("TestVectorDraw", "Press 'V' to toggle vsync.");
 
-	dsSystemAllocator renderAllocator;
 	DS_VERIFY(dsSystemAllocator_initialize(&renderAllocator, DS_ALLOCATOR_NO_LIMIT));
-	dsSystemAllocator applicationAllocator;
 	DS_VERIFY(dsSystemAllocator_initialize(&applicationAllocator, DS_ALLOCATOR_NO_LIMIT));
-	dsSystemAllocator testVectorDrawAllocator;
 	DS_VERIFY(dsSystemAllocator_initialize(&testVectorDrawAllocator, DS_ALLOCATOR_NO_LIMIT));
 
 	dsRendererOptions rendererOptions;
@@ -648,7 +705,7 @@ int dsMain(int argc, const char** argv)
 			&rendererOptions, dsRenderBootstrap_rendererID(rendererType)))
 	{
 		DS_LOG_ERROR_F("TestVectorDraw", "Couldn't setup renderer options.");
-		return 0;
+		return NULL;
 	}
 
 	dsRenderer* renderer = dsRenderBootstrap_createRenderer(rendererType,
@@ -656,7 +713,7 @@ int dsMain(int argc, const char** argv)
 	if (!renderer)
 	{
 		DS_LOG_ERROR_F("TestVectorDraw", "Couldn't create renderer: %s", dsErrorString(errno));
-		return 2;
+		return NULL;
 	}
 
 	dsRenderer_setVSync(renderer, dsVSync_TripleBuffer);
@@ -668,7 +725,7 @@ int dsMain(int argc, const char** argv)
 		dsGfxFormat_decorate(dsGfxFormat_R8G8B8A8, dsGfxFormat_SRGB)))
 	{
 		DS_LOG_ERROR_F("TestVectorDraw", "sRGB requested but not supported by the current target.");
-		return 2;
+		return NULL;
 	}
 
 	dsShaderVersion shaderVersions[] =
@@ -690,30 +747,23 @@ int dsMain(int argc, const char** argv)
 	if (!application)
 	{
 		DS_LOG_ERROR_F("TestVectorDraw", "Couldn't create application: %s", dsErrorString(errno));
-		dsRenderer_destroy(renderer);
-		return 2;
+		return NULL;
 	}
 
-	TestVectorDraw testVectorDraw;
-	memset(&testVectorDraw, 0, sizeof(testVectorDraw));
-	if (!setup(&testVectorDraw, application, (dsAllocator*)&testVectorDrawAllocator, srgb))
+#if DS_HAS_EASY_PROFILER
+	dsEasyProfiler_start(false);
+#if DS_ANDROID
+	dsApplication_requestAndroidPermission(application, "android.permission.ACCESS_LOCAL_NETWORK",
+		&startEasyProfilerOnPermission, NULL);
+#else
+	dsEasyProfiler_startListening(DS_DEFAULT_EASY_PROFILER_PORT);
+#endif
+#endif
+
+	if (!setup(application, (dsAllocator*)&testVectorDrawAllocator, srgb))
 	{
-		shutdown(&testVectorDraw);
-		return 3;
+		dsApplication_destroy(application);
+		return NULL;
 	}
-
-	int exitCode = dsApplication_run(application);
-
-	shutdown(&testVectorDraw);
-	dsSDLApplication_destroy(application);
-	dsRenderer_destroy(renderer);
-
-	if (!validateAllocator((dsAllocator*)&renderAllocator, "render"))
-		exitCode = 4;
-	if (!validateAllocator((dsAllocator*)&applicationAllocator, "application"))
-		exitCode = 4;
-	if (!validateAllocator((dsAllocator*)&testVectorDrawAllocator, "TestVectorDraw"))
-		exitCode = 4;
-
-	return exitCode;
+	return application;
 }

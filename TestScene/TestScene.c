@@ -21,6 +21,7 @@
 #include <DeepSea/Application/Window.h>
 #include <DeepSea/ApplicationSDL/SDLApplication.h>
 
+#include <DeepSea/Core/Memory/Allocator.h>
 #include <DeepSea/Core/Memory/SystemAllocator.h>
 #include <DeepSea/Core/Streams/Path.h>
 #include <DeepSea/Core/Streams/ResourceStream.h>
@@ -76,6 +77,10 @@ typedef struct TestScene
 	float rotation;
 } TestScene;
 
+static dsSystemAllocator renderAllocator;
+static dsSystemAllocator applicationAllocator;
+static dsSystemAllocator testSceneAllocator;
+
 static void printHelp(const char* programPath)
 {
 	printf("usage: %s [OPTIONS]\n", dsPath_getFileName(programPath));
@@ -100,33 +105,49 @@ static bool validateAllocator(dsAllocator* allocator, const char* name)
 	return false;
 }
 
-static bool processEvent(
-	dsApplication* application, dsWindow* window, const dsEvent* event, void* userData)
+static void validateAllocators(void* userData)
+{
+	DS_UNUSED(userData);
+	validateAllocator((dsAllocator*)&renderAllocator, "render");
+	validateAllocator((dsAllocator*)&applicationAllocator, "application");
+	validateAllocator((dsAllocator*)&testSceneAllocator, "TestScene");
+}
+
+static bool processEvent(dsApplication* application, const dsEvent* event, void* userData)
 {
 	TestScene* testScene = (TestScene*)userData;
 	dsRenderer* renderer = application->renderer;
-	DS_ASSERT(!window || window == testScene->window);
 	switch (event->type)
 	{
 		case dsAppEventType_WindowClosed:
-			DS_VERIFY(dsWindow_destroy(window));
+		case dsAppEventType_WindowDestroyed:
+			DS_ASSERT(event->window == testScene->window);
+			DS_VERIFY(dsWindow_destroy(testScene->window));
 			testScene->window = NULL;
 			return false;
+		case dsAppEventType_WindowChanged:
+			DS_ASSERT(event->windowChange.window == testScene->window);
+			if (event->windowChange.flags & dsWindowChangeFlags_SurfaceSize)
+			{
+				DS_VERIFY(dsView_setDimensions(testScene->view, testScene->window->surface->width,
+					testScene->window->surface->height, testScene->window->surface->rotation));
+			}
+			return true;
 		case dsAppEventType_SurfaceInvalidated:
 			DS_VERIFY(dsView_setSurface(testScene->view, "windowColor", testScene->window->surface,
 				dsGfxSurfaceType_ColorRenderSurface));
 			DS_VERIFY(dsView_setSurface(testScene->view, "windowDepth", testScene->window->surface,
 				dsGfxSurfaceType_DepthRenderSurface));
 			testScene->invalidatedFrame = renderer->frameNumber;
-			// Fall through
-		case dsAppEventType_WindowResized:
 			DS_VERIFY(dsView_setDimensions(testScene->view, testScene->window->surface->width,
 				testScene->window->surface->height, testScene->window->surface->rotation));
 			// Need to update the view again if the surfaces have been set.
-			if (event->type == dsAppEventType_SurfaceInvalidated)
-				dsView_update(testScene->view);
+			dsView_update(testScene->view);
 			return true;
 		case dsAppEventType_KeyDown:
+			if (event->key.window != testScene->window)
+				return true;
+
 			switch (event->key.key)
 			{
 				case dsKeyCode_Space:
@@ -136,7 +157,7 @@ static bool processEvent(
 				{
 					// The key down will be re-sent when re-creating the window.
 					if (testScene->invalidatedFrame + 2 > renderer->frameNumber)
-						return false;
+						return true;
 
 					uint32_t samples = renderer->surfaceSamples;
 					if (samples == 1)
@@ -176,6 +197,7 @@ static bool processEvent(
 						dsRenderer_setVSync(testScene->renderer, dsVSync_Disabled);
 					return false;
 				case dsKeyCode_ACBack:
+				case dsKeyCode_ACExit:
 					dsApplication_quit(application, 0);
 					return false;
 				default:
@@ -210,34 +232,43 @@ static void draw(dsApplication* application, dsWindow* window, void* userData)
 		testScene->multithreadedRendering ? testScene->threadManager : NULL));
 }
 
-static bool setup(
-	TestScene* testScene, dsApplication* application, dsAllocator* allocator, float updateFps)
+static void shutdown(void* userData)
+{
+	TestScene* testScene = (TestScene*)userData;
+	DS_VERIFY(dsView_destroy(testScene->view));
+	dsScene_destroy(testScene->scene);
+	dsSceneThreadManager_destroy(testScene->threadManager);
+	dsThreadPool_destroy(testScene->threadPool);
+	dsSceneResources_freeRef(testScene->resources);
+	DS_VERIFY(dsWindow_destroy(testScene->window));
+	DS_VERIFY(dsAllocator_free(testScene->allocator, testScene));
+}
+
+static bool setup(dsApplication* application, dsAllocator* allocator, float updateFps)
 {
 	dsRenderer* renderer = application->renderer;
+	DS_VERIFY(dsApplication_setFinalizer(application, &validateAllocators, NULL));
+
+	TestScene* testScene = DS_ALLOCATE_OBJECT(allocator, TestScene);
+	if (!testScene)
+		return false;
+
+	memset(testScene, 0, sizeof(TestScene));
 	testScene->allocator = allocator;
 	testScene->renderer = renderer;
+	DS_VERIFY(dsApplication_setUserData(application, testScene, &shutdown));
 
 	dsEventResponder responder = {&processEvent, testScene, 0, 0};
 	DS_VERIFY(dsApplication_addEventResponder(application, &responder));
 	DS_VERIFY(dsApplication_setUpdateFunction(application, &update, testScene, NULL));
 
-	uint32_t width = dsApplication_adjustWindowSize(application, 0, 800);
-	uint32_t height = dsApplication_adjustWindowSize(application, 0, 600);
-	testScene->window = dsWindow_create(application, allocator, "Test Scene", NULL,
-		NULL, width, height, dsWindowFlags_Resizeable | dsWindowFlags_DelaySurfaceCreate,
-		dsRenderSurfaceUsage_ClientRotations);
+	uint32_t width = dsApplication_adjustWindowSize(application, NULL, 800);
+	uint32_t height = dsApplication_adjustWindowSize(application, NULL, 600);
+	testScene->window = dsWindow_create(application, allocator, "Test Scene", NULL, NULL, width,
+		height, dsWindowFlags_Resizable, dsRenderSurfaceUsage_ClientRotations);
 	if (!testScene->window)
 	{
 		DS_LOG_ERROR_F("TestScene", "Couldn't create window: %s", dsErrorString(errno));
-		return false;
-	}
-
-	if (DS_ANDROID || DS_IOS)
-		dsWindow_setStyle(testScene->window, dsWindowStyle_FullScreen);
-
-	if (!dsWindow_createSurface(testScene->window))
-	{
-		DS_LOG_ERROR_F("TestScene", "Couldn't create window surface: %s", dsErrorString(errno));
 		return false;
 	}
 
@@ -362,23 +393,18 @@ static bool setup(
 	return true;
 }
 
-static void shutdown(TestScene* testScene)
+#if DS_ANDROID && DS_HAS_EASY_PROFILER
+static void startEasyProfilerOnPermission(void* userData, const char* permission, bool granted)
 {
-	DS_VERIFY(dsView_destroy(testScene->view));
-	dsScene_destroy(testScene->scene);
-	dsSceneThreadManager_destroy(testScene->threadManager);
-	dsThreadPool_destroy(testScene->threadPool);
-	dsSceneResources_freeRef(testScene->resources);
-	DS_VERIFY(dsWindow_destroy(testScene->window));
+	DS_UNUSED(userData);
+	DS_UNUSED(permission);
+	if (granted)
+		dsEasyProfiler_startListening(DS_DEFAULT_EASY_PROFILER_PORT);
 }
-
-int dsMain(int argc, const char** argv)
-{
-#if DS_HAS_EASY_PROFILER
-	dsEasyProfiler_start(false);
-	dsEasyProfiler_startListening(DS_DEFAULT_EASY_PROFILER_PORT);
 #endif
 
+dsApplication* dsMain(int argc, const char* const* argv)
+{
 	dsRendererType rendererType = dsRendererType_Default;
 	const char* deviceName = NULL;
 	float updateFps = 0.0f;
@@ -387,7 +413,7 @@ int dsMain(int argc, const char** argv)
 		if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0)
 		{
 			printHelp(argv[0]);
-			return 0;
+			return NULL;
 		}
 		else if (strcmp(argv[i], "-r") == 0 || strcmp(argv[i], "--renderer") == 0)
 		{
@@ -395,14 +421,14 @@ int dsMain(int argc, const char** argv)
 			{
 				printf("--renderer option requires an argument\n");
 				printHelp(argv[0]);
-				return 1;
+				return NULL;
 			}
 			rendererType = dsRenderBootstrap_rendererTypeFromName(argv[++i]);
 			if (rendererType == dsRendererType_Default)
 			{
 				printf("Unknown renderer type: %s\n", argv[i]);
 				printHelp(argv[0]);
-				return 1;
+				return NULL;
 			}
 		}
 		else if (strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--device") == 0)
@@ -411,7 +437,7 @@ int dsMain(int argc, const char** argv)
 			{
 				printf("--device option requires an argument\n");
 				printHelp(argv[0]);
-				return 1;
+				return NULL;
 			}
 			deviceName = argv[++i];
 		}
@@ -421,7 +447,7 @@ int dsMain(int argc, const char** argv)
 			{
 				printf("--update-fps option requires an argument\n");
 				printHelp(argv[0]);
-				return 1;
+				return NULL;
 			}
 
 			char* endPtr;
@@ -430,14 +456,14 @@ int dsMain(int argc, const char** argv)
 			{
 				printf("--update-fps option must be a float >= 0\n");
 				printHelp(argv[0]);
-				return 1;
+				return NULL;
 			}
 		}
 		else if (*argv[i])
 		{
 			printf("Unknown option: %s\n", argv[i]);
 			printHelp(argv[0]);
-			return 1;
+			return NULL;
 		}
 	}
 
@@ -448,11 +474,8 @@ int dsMain(int argc, const char** argv)
 	DS_LOG_INFO("TestScene", "Press '3' to toggle multi-threaded rendering.");
 	DS_LOG_INFO("TestScene", "Press 'V' to toggle vsync.");
 
-	dsSystemAllocator renderAllocator;
 	DS_VERIFY(dsSystemAllocator_initialize(&renderAllocator, DS_ALLOCATOR_NO_LIMIT));
-	dsSystemAllocator applicationAllocator;
 	DS_VERIFY(dsSystemAllocator_initialize(&applicationAllocator, DS_ALLOCATOR_NO_LIMIT));
-	dsSystemAllocator testSceneAllocator;
 	DS_VERIFY(dsSystemAllocator_initialize(&testSceneAllocator, DS_ALLOCATOR_NO_LIMIT));
 
 	dsRendererOptions rendererOptions;
@@ -464,7 +487,7 @@ int dsMain(int argc, const char** argv)
 			&rendererOptions, dsRenderBootstrap_rendererID(rendererType)))
 	{
 		DS_LOG_ERROR_F("TestScene", "Couldn't setup renderer options.");
-		return 0;
+		return NULL;
 	}
 
 	dsRenderer* renderer = dsRenderBootstrap_createRenderer(rendererType,
@@ -472,7 +495,7 @@ int dsMain(int argc, const char** argv)
 	if (!renderer)
 	{
 		DS_LOG_ERROR_F("TestScene", "Couldn't create renderer: %s", dsErrorString(errno));
-		return 2;
+		return NULL;
 	}
 
 	dsRenderer_setVSync(renderer, dsVSync_TripleBuffer);
@@ -485,35 +508,28 @@ int dsMain(int argc, const char** argv)
 	if (!application)
 	{
 		DS_LOG_ERROR_F("TestScene", "Couldn't create application: %s", dsErrorString(errno));
-		dsRenderer_destroy(renderer);
-		return 2;
+		return NULL;
 	}
+
+#if DS_HAS_EASY_PROFILER
+	dsEasyProfiler_start(false);
+#if DS_ANDROID
+	dsApplication_requestAndroidPermission(application, "android.permission.ACCESS_LOCAL_NETWORK",
+		&startEasyProfilerOnPermission, NULL);
+#else
+	dsEasyProfiler_startListening(DS_DEFAULT_EASY_PROFILER_PORT);
+#endif
+#endif
 
 	char assetsPath[DS_PATH_MAX];
 	DS_VERIFY(dsResourceStream_getPath(assetsPath, sizeof(assetsPath), dsFileResourceType_Embedded,
 		"TestScene-assets"));
 	dsResourceStream_setEmbeddedDirectory(assetsPath);
 
-	TestScene testScene;
-	memset(&testScene, 0, sizeof(testScene));
-	if (!setup(&testScene, application, (dsAllocator*)&testSceneAllocator, updateFps))
+	if (!setup(application, (dsAllocator*)&testSceneAllocator, updateFps))
 	{
-		shutdown(&testScene);
-		return 3;
+		dsApplication_destroy(application);
+		return NULL;
 	}
-
-	int exitCode = dsApplication_run(application);
-
-	shutdown(&testScene);
-	dsSDLApplication_destroy(application);
-	dsRenderer_destroy(renderer);
-
-	if (!validateAllocator((dsAllocator*)&renderAllocator, "render"))
-		exitCode = 4;
-	if (!validateAllocator((dsAllocator*)&applicationAllocator, "application"))
-		exitCode = 4;
-	if (!validateAllocator((dsAllocator*)&testSceneAllocator, "TestScene"))
-		exitCode = 4;
-
-	return exitCode;
+	return application;
 }
