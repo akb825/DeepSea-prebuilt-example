@@ -434,7 +434,7 @@ static bool setup(dsApplication* application, dsAllocator* allocator, bool srgb)
 	uint32_t targetWindowSize = dsApplication_adjustWindowSize(application, NULL, TARGET_SIZE);
 	testVectorDraw->window = dsWindow_create(application, allocator, "Test Vector Draw", NULL,
 		NULL, targetWindowSize, targetWindowSize, dsWindowFlags_Resizable,
-		dsRenderSurfaceUsage_ClientRotations);
+		dsRenderSurfaceUsage_ClientRotations, dsRenderSurfaceColorType_SDR);
 	if (!testVectorDraw->window)
 	{
 		DS_LOG_ERROR_F("TestVectorDraw", "Couldn't create window: %s", dsErrorString(errno));
@@ -446,10 +446,10 @@ static bool setup(dsApplication* application, dsAllocator* allocator, bool srgb)
 	if (!createFramebuffer(testVectorDraw))
 		DS_PROFILE_FUNC_RETURN(false);
 
-	dsAttachmentInfo attachment = {dsAttachmentUsage_Clear | dsAttachmentUsage_KeepAfter,
-		renderer->surfaceColorFormat, DS_SURFACE_ANTIALIAS_SAMPLES};
+	dsRenderPassAttachmentInfo attachment = {dsAttachmentUsage_Clear | dsAttachmentUsage_KeepAfter,
+		dsGfxFormat_SDRSurfaceColor, DS_SURFACE_ANTIALIAS_SAMPLES};
 
-	dsAttachmentRef colorAttachment = {0, true};
+	dsRenderPassAttachmentRef colorAttachment = {0, true};
 	uint32_t depthStencilAttachment = DS_NO_ATTACHMENT;
 	dsRenderSubpassInfo subpass =
 	{
@@ -698,8 +698,8 @@ dsApplication* dsMain(int argc, const char* const* argv)
 	dsRendererOptions rendererOptions;
 	dsRenderer_defaultOptions(&rendererOptions, "TestVectorDraw", 0);
 	rendererOptions.deviceName = deviceName;
-	rendererOptions.depthBits = 0;
-	rendererOptions.stencilBits = 0;
+	rendererOptions.renderSurfaceHint.depthBits = 0;
+	rendererOptions.renderSurfaceHint.stencilBits = 0;
 	rendererOptions.surfaceSamples = 4;
 	if (!dsSDLApplication_prepareRendererOptions(
 			&rendererOptions, dsRenderBootstrap_rendererID(rendererType)))
